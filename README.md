@@ -9,13 +9,13 @@ This repository contains the source and build instructions for making your own s
 - Keeps the AS3935 listening while the ESP32 sleeps; the sensor interrupt wakes the ESP32.
 - Sends a health heartbeat every six hours and captured observations when activity occurs.
 - Buffers up to 128 observations in a checksummed flash queue during network outages and retries later.
-- Uses verified HTTPS and HMAC-signed ingestion, with a separate dashboard read token.
+- Uses verified HTTPS and HMAC-signed ingestion, with one separate token for dashboard access and station Wi-Fi changes.
 - Shows 24-hour and seven-day lightning range plots, weekly lightning counts, event history, and JSON export in a cream/white dashboard. Diagnostic range updates are hidden by default and excluded from weekly bars. Charts use all stored records of the selected types in their period, independently of table pagination.
 - Remembers dashboard access in a trusted browser, with tab-only access and explicit sign-out available.
 
 One sensor provides a statistical range estimate, **not a compass bearing or exact strike location**. This is a hobby instrument, not a certified lightning warning system. A quiet or offline detector does not establish that it is safe outdoors.
 
-Firmware **1.0.4** adds interrupt diagnostics and reduces sensor-service gaps during network waits. It is build-tested and awaiting hardware acceptance; existing stations do not update automatically. See the [range-update investigation and deferred checks](docs/interrupt-investigation.html) for findings, limitations and the next bench procedure.
+Firmware **1.1.0** carries forward the interrupt diagnostics and shorter sensor-service gaps introduced in 1.0.4. It is build-tested and awaiting hardware acceptance. Existing stations do not update automatically. See the [range-update investigation and deferred checks](docs/interrupt-investigation.html) for findings, limitations and the next bench procedure.
 
 ## Hardware
 
@@ -113,7 +113,7 @@ flowchart LR
   Sleep -->|Sensor wake or timer| Feather
 ```
 
-The sensor remains powered; Wi-Fi, the Feather LED and switched peripheral rail are off during sleep. Quiet operation normally has four health uploads per day. Failed connections retry after 15 minutes; noisy/stuck interrupts can trigger a 60-second recovery interval. At an indicated 3.40 V or below, firmware defers Wi-Fi and preserves sensing where possible. See [design rationale](docs/design.md) and [firmware behavior](docs/firmware.md).
+The sensor stays powered while the Feather sleeps. A lightning detection wakes the device and triggers an immediate upload attempt, and the visible dashboard checks for new reports every five seconds. Quiet operation normally has four health uploads per day. Failed uploads retry starting at 15 seconds, up to 15 minutes. Noisy or stuck interrupts can trigger a 60-second recovery interval. At an indicated 3.40 V or below, firmware defers Wi-Fi and preserves sensing where possible. Station owners can [queue a Wi-Fi change](docs/cloud-setup.md#change-station-wi-fi) without reflashing as long as the current network still works. See [firmware behavior](docs/firmware.md) for details.
 
 The SparkFun red power LED is wired directly to its supply. Software cannot turn it off. After initial tests, its **LED jumper trace** can be opened with both battery and USB disconnected; do not cut interface/address traces. Leaving it on materially increases sleep consumption. Battery lifetime is an estimate until complete-device current and transaction charge have been measured. The dashboard percentage is a voltage-based approximation and is affected by USB charging, load and temperature.
 

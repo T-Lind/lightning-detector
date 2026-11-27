@@ -54,17 +54,26 @@ export class DashboardClient {
     return this.persistence;
   }
 
-  async request(path) {
+  async request(path, { method = 'GET', body } = {}) {
     const revision = this.revision;
     const controller = new AbortController();
     this.controllers.add(controller);
     const timeout = setTimeout(() => controller.abort(), this.timeoutMs);
     const assertCurrent = () => { if (revision !== this.revision) throw new SupersededRequest(); };
     try {
-      const response = await this.fetchImpl(path, { headers: { Authorization: `Bearer ${this.token}` },
-        cache: 'no-store', signal: controller.signal });
+      const headers = { Authorization: `Bearer ${this.token}` };
+      const options = { method, headers, cache: 'no-store', signal: controller.signal };
+      if (body !== undefined) {
+        headers['Content-Type'] = 'application/json';
+        options.body = JSON.stringify(body);
+      }
+      const response = await this.fetchImpl(path, options);
       assertCurrent();
       if (response.status === 401) throw new AuthenticationError('Your dashboard token was rejected. Check it and try again.');
+      if (method !== 'GET' && [400, 409].includes(response.status)) {
+        const detail = await response.json();
+        throw new ServiceError(detail.error || 'The request could not be completed.');
+      }
       if (!response.ok) throw new ServiceError('The dashboard service is unavailable. Try again in a moment.');
       const result = await response.json();
       assertCurrent();

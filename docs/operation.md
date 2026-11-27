@@ -37,7 +37,8 @@ Do not retrieve, adjust, charge or unplug the outdoor instrument during a storm.
 | Symptom | Checks / action |
 | --- | --- |
 | `Sensor FAULT` | Verify 3V/GND, CS27, exact SCK5/MO19/MI21 pins, SPI interface jumper and solder bridges. `beginSPI` alone always returns true; readback/calibration must pass. |
-| No upload, queue grows | Check 2.4GHz Wi-Fi credentials, password quoting, Worker URL without trailing slash, API/device ID, HMAC text secret and reachable NTP. Inspect serial upload status; firmware waits 15m after failures. |
+| No upload, queue grows | Check 2.4GHz Wi-Fi credentials, password quoting, Worker URL without trailing slash, API/device ID, HMAC text secret and reachable NTP. Inspect serial upload status; retry delay starts at 15s and rises to 15m. |
+| Wi-Fi change is waiting or failed | Keep the old network available until confirmation. The device checks for commands only when it reports. A failed trial keeps its previous settings. If neither network is usable, follow [USB recovery](firmware.md#production-settings). |
 | Network configuration incomplete | Install real `secrets.h` and a valid PEM `tls_ca.h`; examples intentionally prevent networking. Rebuild and flash `feather`. |
 | HTTP 401 ingestion | HMAC/device ID mismatch; secrets must be identical literal 64-character text, not hex-decoded on one side. |
 | HTTP 400 ingestion | Invalid clock or event fields. Check NTP, firmware version and actual request; fix invalid data before retrying a blocked batch. |
@@ -50,7 +51,7 @@ Do not retrieve, adjust, charge or unplug the outdoor instrument during a storm.
 | Deep sleep current is high | Disconnect USB; cut sensor LED jumper; switched rail off; inspect I2C pull-up bridges and continuous IRQ wakes. Measure battery-side current with an instrument that tolerates Wi-Fi bursts. |
 | Restarts during radio activity | Recharge battery; verify JST, short/strained harness, regulator supply and meter burden. A series µA meter can cause a brownout. |
 | Battery voltage seems wrong | GPIO35 is already divided by 2; compare millivolts-based ADC average with a meter and adjust BATTERY_CAL. Don't add a second divider or show battery percent. |
-| No tab notifications | Permission, secure origin, open visible browser, newly received timed detection and initial-load suppression. For closed-tab/mobile alerts configure an external webhook. |
+| Dashboard is not showing a fresh observation | Check station report time and browser check time separately. An open, visible dashboard checks every 5s. Closed-tab and mobile notifications are not enabled. |
 | Water/condensation | Disconnect battery indoors when safe. Dry/inspect; check gasket, vent O-ring, wall hole finish and humidity during assembly. Retest the empty box before redeployment. |
 
 Keep an incident record: UTC time, firmware/config, sensor tuning, RSSI, battery, noise events, mounting/photo and observed weather. Change one setting/location at a time so field results remain interpretable.

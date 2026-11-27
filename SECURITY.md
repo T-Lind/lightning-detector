@@ -9,7 +9,7 @@ Keep these private:
 - Compiled firmware and full-flash backups: they can embed Wi-Fi passwords and ingestion secrets, even when the source tree looks clean.
 - Raw serial/device logs, actual service/account/database/device IDs and location information when sharing a build report.
 
-The login page can be public; status/history APIs require the read token. Ingestion uses a different HMAC secret. Do not make the sensor readings public by embedding a token in dashboard JavaScript. The Git ignore list is a convenience, not a substitute for reviewing staged files.
+The login page can be public. The dashboard token authorizes reading status and history and changing station Wi-Fi. Share it only with people who should be able to manage the station. Ingestion uses a different HMAC secret. Do not make the sensor readings public by embedding a token in dashboard JavaScript. The Git ignore list is a convenience, not a substitute for reviewing staged files.
 
 Remembered access lives in browser local storage after validation. Anyone able to use or compromise that browser profile may read the station. Use tab-only access on shared computers; sign out clears saved access. Rotate exposed secrets in Cloudflare and rebuild firmware after an ingestion/Wi-Fi secret change. Clearing a browser's storage does not rotate the server token.
 

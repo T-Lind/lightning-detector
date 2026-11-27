@@ -30,7 +30,7 @@ Record the actual delivered part revisions and measurements here or in a separat
 ## Firmware / network acceptance
 
 - [ ] LittleFS initialized once; normal firmware mounts without formatting.
-- [ ] Real device and read secrets differ from each other and from dummy test keys.
+- [ ] Real device and dashboard secrets differ from each other and from dummy test keys.
 - [ ] Correct Worker URL / ID / TLS root installed; malformed CA makes upload fail, never insecure fallback.
 - [ ] Initial heartbeat accepted; private dashboard rejects unauthenticated reads.
 - [ ] IRQ wake works from battery-powered deep sleep.

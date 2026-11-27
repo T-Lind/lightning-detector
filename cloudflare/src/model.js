@@ -1,3 +1,5 @@
+import {validWifiId} from './wifi.js';
+
 export const DISTANCES = new Set([1,5,6,8,10,12,14,17,20,24,27,31,34,37,40,63]);
 export const TYPES = new Set(['heartbeat','lightning','noise','disturber','range_change','sensor_fault']);
 const integer = (v,lo,hi) => Number.isSafeInteger(v) && v>=lo && v<=hi;
@@ -9,7 +11,10 @@ export function validateBatch(body, deviceId, now) {
      !integer(body.rssi,-127,0) || !integer(body.dropped_total,0,0xffffffff) ||
      !integer(body.rejected_total,0,0xffffffff) ||
      typeof body.storage_ok!=='boolean' || typeof body.sensor_ok!=='boolean' ||
-     !Array.isArray(body.events) || body.events.length<1 || body.events.length>16)
+     !Array.isArray(body.events) || body.events.length<1 || body.events.length>16 ||
+     (body.wifi_config!==undefined && typeof body.wifi_config!=='boolean') ||
+     (body.wifi_result!==undefined && (body.wifi_config!==true || !validWifiId(body.wifi_result?.id) ||
+        !['applied','failed'].includes(body.wifi_result.state))))
     throw new Error('Invalid batch envelope or clock; synchronize NTP');
   const ids=new Set();
   for(const e of body.events) {

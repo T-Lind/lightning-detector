@@ -15,6 +15,8 @@
 #include <algorithm>
 #include "config.h"
 #include "interrupt_reason.h"
+#include "upload_policy.h"
+#include "wifi_profile.h"
 #if __has_include("secrets.h")
 #include "secrets.h"
 #else
@@ -24,6 +26,9 @@
 #include "tls_ca.h"
 #else
 #include "tls_ca.example.h"
+#endif
+#ifndef WIFI_PROFILE_REVISION
+#define WIFI_PROFILE_REVISION 1
 #endif
 
 // RTC RAM survives deep sleep, not removal of power. Flash queue survives both.
@@ -37,7 +42,10 @@ struct Event {
 enum Kind : uint8_t { HEARTBEAT, LIGHTNING_EVENT, NOISE_EVENT, DISTURBER, RANGE_CHANGE, SENSOR_FAULT };
 const char* names[] = {"heartbeat", "lightning", "noise", "disturber", "range_change", "sensor_fault"};
 RTC_DATA_ATTR uint32_t magic = 0;
-RTC_DATA_ATTR int64_t nextHeartbeat = 0, nextUpload = 0;
+RTC_DATA_ATTR int64_t nextHeartbeat = 0, nextRoutineUpload = 0, nextRetry = 0, lastClockSync = 0;
+RTC_DATA_ATTR uint8_t uploadFailures = 0;
+RTC_DATA_ATTR bool retryingLightning = false;
+RTC_DATA_ATTR char unsavedWifiFailure[wifi_profile::ID_LEN + 1] = {};
 RTC_DATA_ATTR uint32_t rejected = 0;
 RTC_DATA_ATTR uint8_t fastNoiseWakes = 0;
 RTC_DATA_ATTR int64_t lastNoiseWake = 0;
@@ -62,6 +70,14 @@ struct InterruptDiagnostic {
   const char* phase = "boot";
 } lastInterrupt;
 const char* queuePath[] = {"/queue0.bin", "/queue1.bin"};
+enum WifiResult : uint8_t { WIFI_NONE, WIFI_APPLIED, WIFI_FAILED };
+struct SavedWifi {
+  uint32_t revision;
+  wifi_profile::Profile profile;
+  char id[wifi_profile::ID_LEN + 1];
+  WifiResult result;
+};
+SavedWifi savedWifi{};
 
 int64_t epoch() { return static_cast<int64_t>(time(nullptr)); }
 bool validClock() { return epoch() >= 1767225600; }
@@ -181,6 +197,17 @@ void pollDuringNetwork(const char* phase) {
   Event e{};
   if(readPending(e,phase)) { ++networkCaptures; if(storageOK) append(e); }
 }
+void drainPending(const char* phase, uint8_t limit=3) {
+  while(limit-- && sensorOK) {
+    Event e{};
+    if(!readPending(e,phase)) break;
+    if(storageOK) append(e);
+  }
+}
+bool queuedLightning() {
+  for(uint16_t i=0;i<count;++i) if(events[i].kind==LIGHTNING_EVENT) return true;
+  return false;
+}
 bool configureSensor() {
   // beginSPI() returns true without probing hardware. Verify actual register readback.
   sensor.setIndoorOutdoor(OUTDOOR);
@@ -208,41 +235,80 @@ String sign(const String &body) {
   return String(hex);
 }
 bool configuredNetwork() {
-  return strcmp(WIFI_SSID,"CHANGE_ME")!=0 && strlen(DEVICE_SECRET)==64 &&
+  return (savedWifi.profile.ssid[0] || strcmp(WIFI_SSID,"CHANGE_ME")!=0) && strlen(DEVICE_SECRET)==64 &&
     strncmp(API_BASE_URL,"https://",8)==0 && strlen(TLS_CA_CERT)>100;
 }
-bool connectNetwork() {
-  if(!configuredNetwork()) { Serial.println("Network disabled: configure secrets and TLS root."); return false; }
-  networkCaptures=0;
-  WiFi.persistent(false); WiFi.mode(WIFI_STA); WiFi.begin(WIFI_SSID,WIFI_PASSWORD);
+bool associate(const char* ssid, const char* password, const char* phase="wifi-association") {
+  WiFi.persistent(false); WiFi.mode(WIFI_STA); WiFi.begin(ssid,password);
   uint32_t t=millis();
-  while(WiFi.status()!=WL_CONNECTED && millis()-t<cfg::WIFI_TIMEOUT_MS) { pollDuringNetwork("wifi-association"); delay(20); }
+  while(WiFi.status()!=WL_CONNECTED && millis()-t<cfg::WIFI_TIMEOUT_MS) { pollDuringNetwork(phase); delay(20); }
   if(WiFi.status()!=WL_CONNECTED) { Serial.printf("Wi-Fi association failed: status=%d\n",WiFi.status()); return false; }
-  Serial.printf("Wi-Fi connected: IP=%s RSSI=%ddBm\n",WiFi.localIP().toString().c_str(),WiFi.RSSI());
-  // Wait for a fresh sample: a plausible RTC clock can still have drifted by minutes.
+  Serial.printf("Wi-Fi connected: RSSI=%ddBm\n",WiFi.RSSI());
+  return true;
+}
+bool clockFresh() {
+  return validClock() && lastClockSync && epoch()>=lastClockSync && epoch()-lastClockSync<cfg::CLOCK_REFRESH_S;
+}
+bool syncClock() {
   int64_t beforeSync=epoch();
   sntp_set_sync_status(SNTP_SYNC_STATUS_RESET);
   configTime(0,0,"time.cloudflare.com","pool.ntp.org");
-  t=millis(); bool synced=false;
+  uint32_t t=millis(); bool synced=false;
   while(millis()-t<cfg::NTP_TIMEOUT_MS) {
-      pollDuringNetwork("ntp-wait");
     if(sntp_get_sync_status()==SNTP_SYNC_STATUS_COMPLETED) { synced=true; break; }
-    delay(20);
+    pollDuringNetwork("ntp-wait"); delay(20);
   }
-  if(synced && llabs(epoch()-beforeSync)>60) nextHeartbeat=epoch()+cfg::HEARTBEAT_S;
-  Serial.printf("NTP %s; clock %s\n",synced?"synced":"FAILED",validClock()?"valid":"invalid");
-  return synced && validClock(); // Certificate validity and signed send time need current time.
+  if(synced && validClock()) {
+    lastClockSync=epoch();
+    int64_t jump=lastClockSync-beforeSync-(millis()-t)/1000;
+    // Keep the remaining heartbeat interval when SNTP steps the clock.
+    if(nextHeartbeat && llabs(jump)>2) nextHeartbeat+=jump;
+  } else {
+    sntp_stop();
+    lastClockSync=0;
+  }
+  Serial.printf("NTP %s\n",lastClockSync?"synced":"FAILED");
+  return lastClockSync!=0;
 }
-bool uploadOneBatch() {
-  uint16_t n=std::min(count,cfg::BATCH_SIZE);
+bool connectNetwork(bool &usingRetainedClock) {
+  if(!configuredNetwork()) { Serial.println("Network disabled: configure secrets and TLS root."); return false; }
+  bool saved=savedWifi.profile.ssid[0];
+  if(!associate(saved?savedWifi.profile.ssid:WIFI_SSID,saved?savedWifi.profile.password:WIFI_PASSWORD)) return false;
+  usingRetainedClock=clockFresh();
+  return usingRetainedClock || syncClock();
+}
+int postSigned(const char* path, const String &body, String* response=nullptr) {
+  WiFiClientSecure client; client.setCACert(TLS_CA_CERT); client.setHandshakeTimeout(5);
+  HTTPClient http; http.setConnectTimeout(cfg::HTTP_TIMEOUT_MS); http.setTimeout(cfg::HTTP_TIMEOUT_MS);
+  if(!http.begin(client,String(API_BASE_URL)+path)) return -1;
+  http.addHeader("Content-Type","application/json"); http.addHeader("X-Device-Id",DEVICE_ID);
+  http.addHeader("X-Signature",sign(body));
+  int status=http.POST(body);
+  if(status==200 && response) *response=http.getString();
+  http.end();
+  return status;
+}
+const char* wifiResultId() { return unsavedWifiFailure[0]?unsavedWifiFailure:savedWifi.id; }
+bool uploadOneBatch(wifi_profile::Command &command, int &status) {
+  uint16_t indices[cfg::BATCH_SIZE];
+  bool selected[cfg::QUEUE_CAPACITY]{};
+  uint16_t n=upload_policy::selectBatch(count,cfg::BATCH_SIZE,indices,selected,
+    [](uint16_t i){ return events[i].kind==LIGHTNING_EVENT; });
+  status=0;
   DynamicJsonDocument doc(8192);
   doc["v"]=1; doc["device_id"]=DEVICE_ID; doc["firmware"]=cfg::VERSION;
   doc["sent_at"]=epoch(); doc["rssi"]=WiFi.RSSI();
   doc["dropped_total"]=dropped; doc["storage_ok"]=storageOK;
   doc["sensor_ok"]=sensorOK; doc["rejected_total"]=rejected;
+  doc["wifi_config"]=true;
+  if(*wifiResultId()) {
+    JsonObject result=doc.createNestedObject("wifi_result");
+    result["id"]=wifiResultId();
+    result["state"]=!unsavedWifiFailure[0] && savedWifi.result==WIFI_APPLIED?"applied":"failed";
+  }
   JsonArray arr=doc.createNestedArray("events");
   for(int i=0;i<n;++i) {
-    JsonObject o=arr.createNestedObject(); Event &e=events[i];
+    JsonObject o=arr.createNestedObject(); const Event &e=events[indices[i]];
     o["seq"]=e.seq; o["type"]=names[e.kind];
     if(e.timestamp) o["timestamp"]=e.timestamp; else o["timestamp"]=nullptr;
     if(e.distance!=255) o["distance_raw"]=e.distance; else o["distance_raw"]=nullptr;
@@ -250,28 +316,65 @@ bool uploadOneBatch() {
     o["battery_mv"]=e.battery;
   }
   if(doc.overflowed()) return false;
-  String body; serializeJson(doc,body);
-  WiFiClientSecure client; client.setCACert(TLS_CA_CERT); client.setHandshakeTimeout(5);
-  HTTPClient http; http.setConnectTimeout(cfg::HTTP_TIMEOUT_MS); http.setTimeout(cfg::HTTP_TIMEOUT_MS);
-  if(!http.begin(client,String(API_BASE_URL)+"/api/events")) return false;
-  http.addHeader("Content-Type","application/json"); http.addHeader("X-Device-Id",DEVICE_ID);
-  http.addHeader("X-Signature",sign(body));
-  int status=http.POST(body);
-  String response=status==200?http.getString():"";
-  http.end();
+  String body,response; serializeJson(doc,body);
+  status=postSigned("/api/events",body,&response);
   StaticJsonDocument<2048> ack;
   if(status!=200 || deserializeJson(ack,response)) { Serial.printf("Upload failed: %d\n",status); return false; }
   JsonArray accepted=ack["accepted"].as<JsonArray>();
   // Only remove the exact IDs acknowledged by the authenticated HTTPS endpoint.
   for(int i=0;i<n;++i) {
     bool found=false;
-    for(JsonVariant id:accepted) if(id.as<uint32_t>()==events[i].seq) found=true;
+    for(JsonVariant id:accepted) if(id.is<uint32_t>() && id.as<uint32_t>()==events[indices[i]].seq) found=true;
     if(!found) return false;
   }
-  memmove(events,events+n,(count-n)*sizeof(Event)); count-=n;
+  uint16_t remaining=0;
+  for(uint16_t i=0;i<count;++i) if(!selected[i]) events[remaining++]=events[i];
+  count=remaining;
   if(!saveQueue()) { storageOK=false; return false; }
+  const char* id=ack["wifi"]["id"];
+  if(id && strcmp(id,wifiResultId())!=0)
+    wifi_profile::decode(command,id,ack["wifi"]["sealed"].as<const char*>(),DEVICE_ID,DEVICE_SECRET);
   Serial.printf("Upload OK: %u records acknowledged; queue %u\n",n,count);
   return true;
+}
+void loadWifi() {
+  SavedWifi candidate{};
+  if(prefs.getBytesLength("wifi_v1")==sizeof(candidate) &&
+     prefs.getBytes("wifi_v1",&candidate,sizeof(candidate))==sizeof(candidate) &&
+     candidate.revision==WIFI_PROFILE_REVISION && candidate.id[wifi_profile::ID_LEN]=='\0' &&
+     candidate.profile.ssid[32]=='\0' && candidate.profile.password[63]=='\0' &&
+     (candidate.result==WIFI_APPLIED || candidate.result==WIFI_FAILED)) savedWifi=candidate;
+  mbedtls_platform_zeroize(&candidate,sizeof(candidate));
+}
+void trialWifi(const wifi_profile::Command &command) {
+  Serial.println("Testing a requested Wi-Fi profile.");
+  WiFi.disconnect(true); WiFi.mode(WIFI_OFF);
+  bool connected=associate(command.profile.ssid,command.profile.password,"wifi-trial");
+  drainPending("wifi-trial");
+  if(queuedLightning()) return; // Retry the change after strikes have been sent on the current profile.
+  bool verified=false;
+  if(connected) {
+    StaticJsonDocument<256> probe;
+    probe["action"]="wifi_probe"; probe["device_id"]=DEVICE_ID;
+    probe["id"]=command.id; probe["sent_at"]=epoch();
+    String body; serializeJson(probe,body);
+    verified=postSigned("/api/device/wifi",body)==200;
+  }
+  SavedWifi next=savedWifi;
+  next.revision=WIFI_PROFILE_REVISION;
+  next.result=verified?WIFI_APPLIED:WIFI_FAILED;
+  memcpy(next.id,command.id,sizeof(next.id));
+  if(verified) next.profile=command.profile;
+  if(prefs.putBytes("wifi_v1",&next,sizeof(next))==sizeof(next)) {
+    savedWifi=next; unsavedWifiFailure[0]=0;
+    Serial.println(verified?"New Wi-Fi profile saved.":"Wi-Fi test failed; previous profile kept.");
+  } else {
+    memcpy(unsavedWifiFailure,command.id,sizeof(unsavedWifiFailure));
+    Serial.println("Wi-Fi profile could not be saved; previous profile kept.");
+  }
+  mbedtls_platform_zeroize(&next,sizeof(next));
+  // Use a prompt normal signed report to confirm the durable result over whichever network won.
+  nextHeartbeat=epoch(); nextRoutineUpload=0;
 }
 void sleepNow(uint32_t seconds, bool allowIRQ) {
   WiFi.disconnect(true); WiFi.mode(WIFI_OFF);
@@ -308,12 +411,16 @@ void setup() {
   pinMode(NEOPIXEL_I2C_POWER,OUTPUT); digitalWrite(NEOPIXEL_I2C_POWER,LOW);
   pinMode(LED_BUILTIN,OUTPUT); digitalWrite(LED_BUILTIN,LOW);
   SPI.begin(SCK,MISO,MOSI,cfg::CS); sensor.beginSPI(cfg::CS,cfg::SPI_HZ,SPI);
+  bool cold=magic!=0x4C445231 || esp_sleep_get_wakeup_cause()==ESP_SLEEP_WAKEUP_UNDEFINED;
   // Only capture before configuration when a previous successful setup survived sleep.
   // An absent sensor's floating SPI input must never manufacture observations.
-  Event early{}; bool hadEarly=configured && readPending(early,"wake-before-network");
+  Event early{}; bool hadEarly=!cold && configured && readPending(early,"wake-before-network");
   Serial.begin(115200); serialReady=true; printInterruptDiagnostic();
-  bool cold=magic!=0x4C445231 || esp_sleep_get_wakeup_cause()==ESP_SLEEP_WAKEUP_UNDEFINED;
-  if(cold) { magic=0x4C445231; configured=false; nextHeartbeat=nextUpload=0; rejected=0; fastNoiseWakes=0; nextSeq=seqEnd=0; }
+  if(cold) {
+    magic=0x4C445231; configured=false; rejected=0; nextSeq=seqEnd=0;
+    nextHeartbeat=nextRoutineUpload=nextRetry=lastClockSync=0;
+    lastNoiseWake=0; fastNoiseWakes=uploadFailures=0; retryingLightning=false; unsavedWifiFailure[0]=0;
+  }
   sensorOK=configured;
   if(!configured) { sensorOK=configureSensor(); configured=sensorOK; }
   else { sensorOK=sensor.readIndoorOutdoor()==OUTDOOR; if(!sensorOK) { sensorOK=configureSensor(); configured=sensorOK; } }
@@ -330,6 +437,7 @@ void setup() {
   if(!storageOK) Serial.println("LittleFS mount failed. See commissioning guide for initial format.");
   else Serial.println("LittleFS mounted OK.");
   if(!prefs.begin("lightning",false)) storageOK=false;
+  else loadWifi();
   if(storageOK) loadQueue();
   if(hadEarly && sensorOK && storageOK) append(early);
   if((cold || epoch()>=nextHeartbeat || !sensorOK) && storageOK) {
@@ -337,36 +445,58 @@ void setup() {
     nextHeartbeat=epoch()+cfg::HEARTBEAT_S;
   }
   // Drain a bounded number of events. Persistent noise is not a lightning count.
-  for(int i=0;i<3 && sensorOK;++i) { Event e{}; if(!readPending(e)) break; if(storageOK) append(e); }
+  drainPending("before-network");
   bool noisy=hadEarly && sensorOK && early.kind==NOISE_EVENT;
   if(noisy) {
-    if(lastNoiseWake && epoch()-lastNoiseWake<10) ++fastNoiseWakes; else fastNoiseWakes=1;
+    if(lastNoiseWake && epoch()>=lastNoiseWake && epoch()-lastNoiseWake<10) {
+      if(fastNoiseWakes<3) ++fastNoiseWakes;
+    } else fastNoiseWakes=1;
     lastNoiseWake=epoch();
   } else fastNoiseWakes=0;
   uint16_t battery=batteryMV();
   Serial.printf("Battery ADC=%umV; storage=%s; queue=%u\n",battery,storageOK?"OK":"FAULT",count);
-  if(count && battery>cfg::LOW_BATTERY_MV && epoch()>=nextUpload) {
-    bool success=false;
-    if(connectNetwork()) {
-      // First NTP sync cannot turn previously untimed records into precise detections.
-      if(!validClock() || nextHeartbeat<1767225600) nextHeartbeat=epoch()+cfg::HEARTBEAT_S;
-      while(count && millis()-started<cfg::MAX_AWAKE_MS) {
-        if(!uploadOneBatch()) { success=false; break; } success=true;
-        Event e{}; if(sensorOK && readPending(e,"after-http") && storageOK) append(e);
-      }
+  bool urgent=queuedLightning();
+  if(count && battery>cfg::LOW_BATTERY_MV &&
+     epoch()>=upload_policy::dueAt(nextRetry,nextRoutineUpload,urgent,retryingLightning)) {
+    if(urgent && !retryingLightning) uploadFailures=0;
+    bool retainedClock=false;
+    bool failed=!connectNetwork(retainedClock);
+    wifi_profile::Command command{};
+    if(!failed) {
+      do {
+        int status;
+        if(!uploadOneBatch(command,status)) {
+          // Recover from a drifting RTC that the server's signed-time window rejected.
+          if(retainedClock && status==400) { retainedClock=false; failed=!syncClock() || !uploadOneBatch(command,status); }
+          else failed=true;
+          if(failed) break;
+        }
+        drainPending("after-http");
+      } while(count && millis()-started<cfg::MAX_AWAKE_MS);
     }
-    nextUpload=epoch()+(success?cfg::MIN_UPLOAD_S:cfg::RETRY_S);
+    if(failed) {
+      retryingLightning=queuedLightning();
+      if(uploadFailures<8) ++uploadFailures;
+      nextRetry=epoch()+upload_policy::retryDelay(cfg::FIRST_RETRY_S,cfg::MAX_RETRY_S,uploadFailures);
+    } else {
+      uploadFailures=0; retryingLightning=false; nextRetry=0; nextRoutineUpload=epoch()+cfg::ROUTINE_UPLOAD_S;
+      // A maintenance trial may extend this wake, but only after queued data is sent.
+      if(!count && command.id[0]) trialWifi(command);
+    }
+    mbedtls_platform_zeroize(&command,sizeof(command));
   }
   WiFi.disconnect(true); WiFi.mode(WIFI_OFF); delay(20);
-  Event late{}; if(sensorOK && readPending(late,"radio-off") && storageOK) append(late);
+  drainPending("radio-off");
   bool backoff=digitalRead(cfg::IRQ)==HIGH || fastNoiseWakes>=3 || !sensorOK;
   uint32_t wait=cfg::HEARTBEAT_S;
   int64_t now=epoch();
   if(nextHeartbeat>now) wait=std::min(wait,static_cast<uint32_t>(nextHeartbeat-now));
   else wait=1;
-  if(count) wait=std::min(wait,static_cast<uint32_t>(std::max<int64_t>(1,nextUpload-now)));
+  urgent=queuedLightning();
+  if(count) wait=std::min(wait,static_cast<uint32_t>(std::max<int64_t>(1,
+    upload_policy::dueAt(nextRetry,nextRoutineUpload,urgent,retryingLightning)-now)));
   if(battery<=cfg::LOW_BATTERY_MV) wait=cfg::HEARTBEAT_S;
-  if(backoff) wait=cfg::NOISE_BACKOFF_S;
+  if(backoff) wait=urgent?std::min(wait,cfg::NOISE_BACKOFF_S):cfg::NOISE_BACKOFF_S;
   sleepNow(wait,!backoff);
 }
 void loop() {

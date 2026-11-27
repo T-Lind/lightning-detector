@@ -19,7 +19,7 @@ Email would be more suitable for a health summary than frequent storm observatio
 
 These are future requirements, not implemented changes:
 
-- Keep provider credentials in server-side secrets, separate from the dashboard read token and the device ingestion secret.
+- Keep provider credentials in server-side secrets, separate from the dashboard token and the device ingestion secret.
 - Notify only on fresh, timed observations. Do not alert on historical queue recovery, untimed lightning, noise, or a disconnected AS3935.
 - Group a burst into one message with a cooldown; let the owner choose whether nearby activity, all activity, station faults or overdue reports matter.
 - Add a durable delivery outbox, bounded retries and a clear delivery status. Do not equate an accepted HTTP request with a notification seen by a person.

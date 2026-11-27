@@ -1,5 +1,6 @@
 import {validateBatch, eventCanonical, detectionTime, summarize} from './model.js';
 import {readTrends} from './trends.js';
+import {cancelWifi, checkWifi, expireWifi, queueWifi, validWifiId, wifiEnabled, wifiForDevice, wifiStatus} from './wifi.js';
 const enc=new TextEncoder();
 const json=(value,status=200)=>new Response(JSON.stringify(value),{status,headers:{
   'Content-Type':'application/json; charset=utf-8','Cache-Control':'no-store',
@@ -57,16 +58,33 @@ async function ingest(request,env,ctx,now) {
     storage_ok=excluded.storage_ok,sensor_ok=excluded.sensor_ok
     WHERE excluded.last_seen>=devices.last_seen`).bind(env.DEVICE_ID,body.sent_at,body.firmware,body.rssi,
       body.dropped_total,body.rejected_total,Number(body.storage_ok),Number(body.sensor_ok)));
-  await env.DB.batch(statements);
+  const writes=await env.DB.batch(statements);
   const placeholders=rows.map(()=>'?').join(',');
   const {results}=await env.DB.prepare(`SELECT seq,fingerprint FROM events WHERE device_id=? AND seq IN (${placeholders})`)
     .bind(env.DEVICE_ID,...rows.map(e=>e.seq)).all();
   const accepted=rows.filter(e=>results.some(r=>r.seq===e.seq && r.fingerprint===e.fingerprint)).map(e=>e.seq);
   if(accepted.length!==rows.length) return json({error:'Sequence reused with different event; reprovision a new device ID',accepted},409);
   // Optional external notification only after the owner explicitly configures it.
-  if(env.ALERT_WEBHOOK_URL && rows.some(e=>e.type==='lightning' && detectionTime(e,now)!==null && e.timestamp>=now-300))
+  if(env.ALERT_WEBHOOK_URL && rows.some((e,i)=>writes[i].meta.changes && e.type==='lightning' &&
+      e.timestamp!==null && e.timestamp>=now-300 && e.timestamp<=now))
     ctx.waitUntil(notify(env,now));
-  return json({accepted});
+  let wifi=null;
+  if(body.wifi_config && wifiEnabled(env)) {
+    try { wifi=await wifiForDevice(env,body.wifi_result,now); }
+    catch { console.error('Wi-Fi command lookup failed'); } // Never withhold a strike ACK for this optional feature.
+  }
+  return json(wifi?{accepted,wifi}:{accepted});
+}
+async function probeWifi(request,env,now) {
+  if(!wifiEnabled(env)) return json({error:'Wi-Fi management is disabled'},503);
+  if(request.headers.get('X-Device-Id')!==env.DEVICE_ID) return json({error:'Unauthorized'},401);
+  let text,body;
+  try { text=await limitedText(request,512); body=JSON.parse(text); }
+  catch { return json({error:'Invalid device probe'},400); }
+  if(!await verified(env.DEVICE_SECRET,text,request.headers.get('X-Signature'))) return json({error:'Unauthorized'},401);
+  if(body?.action!=='wifi_probe' || body.device_id!==env.DEVICE_ID || !validWifiId(body.id) ||
+     !Number.isSafeInteger(body.sent_at) || Math.abs(now-body.sent_at)>300) return json({error:'Invalid device probe'},400);
+  return await checkWifi(env,body.id,now)?json({ok:true}):json({error:'Wi-Fi change no longer pending'},409);
 }
 async function notify(env,now) {
   // Durable 10-minute cooldown claim before network side effect. Failed sends
@@ -87,22 +105,49 @@ export default {
     const url=new URL(request.url); const now=Math.floor(Date.now()/1000);
     try {
       if(url.pathname==='/api/events' && request.method==='POST') return await ingest(request,env,ctx,now);
+      if(url.pathname==='/api/device/wifi' && request.method==='POST') return await probeWifi(request,env,now);
       if(url.pathname.startsWith('/api/')) {
         const token=request.headers.get('Authorization')?.replace(/^Bearer /,'');
         if(!await tokenMatches(token,env.READ_TOKEN)) return json({error:'Dashboard token required'},401);
+        if(url.pathname==='/api/wifi' && request.method==='POST') {
+          if(!wifiEnabled(env)) return json({error:'Wi-Fi management is disabled'},503);
+          if(!/^application\/json(?:\s*;|$)/i.test(request.headers.get('Content-Type')??'')) return json({error:'JSON required'},415);
+          let body;
+          try { body=JSON.parse(await limitedText(request,1024)); }
+          catch { return json({error:'Invalid Wi-Fi settings'},400); }
+          const result=await queueWifi(env,body,now);
+          return result.error?json({error:result.error},result.status):json(result,202);
+        }
+        if(url.pathname.startsWith('/api/wifi/') && request.method==='DELETE') {
+          if(!wifiEnabled(env)) return json({error:'Wi-Fi management is disabled'},503);
+          const id=url.pathname.slice('/api/wifi/'.length);
+          if(!validWifiId(id)) return json({error:'Invalid Wi-Fi change ID'},400);
+          if(!await cancelWifi(env,id,now)) return json({error:'This request was already verified, canceled, replaced, or expired.'},409);
+          return json({canceled:true});
+        }
         if(request.method!=='GET') return json({error:'Method not allowed'},405);
         if(url.pathname==='/api/trends') {
           const hours=Number(url.searchParams.get('hours')??24);
           if(![24,168].includes(hours)) return json({error:'Choose 24 or 168 hours'},400);
           return json(await readTrends(env.DB,env.DEVICE_ID,now,hours));
         }
-        const device=await env.DB.prepare('SELECT * FROM devices WHERE device_id=?').bind(env.DEVICE_ID).first();
         if(url.pathname==='/api/status') {
+          const station=await env.DB.prepare(`SELECT COALESCE((SELECT MAX(rowid) FROM events),0) AS latest_row,
+            COALESCE((SELECT last_seen FROM devices WHERE device_id=?),0) AS last_seen`).bind(env.DEVICE_ID).first();
+          let wifi=null;
+          if(wifiEnabled(env)) {
+            try { wifi={change:await wifiStatus(env,now)}; }
+            catch { console.error('Wi-Fi status lookup failed'); }
+          }
+          const revision=`${station.latest_row}.${station.last_seen}.${wifi?.change?.id??''}.${wifi?.change?.state??''}.${wifi?.change?.can_cancel??''}`;
+          if(url.searchParams.get('after')===revision) return json({unchanged:true});
+          const device=await env.DB.prepare('SELECT * FROM devices WHERE device_id=?').bind(env.DEVICE_ID).first();
           const {results}=await env.DB.prepare(`SELECT * FROM events WHERE device_id=? AND
-            (detected_at>=? OR (detected_at IS NULL AND received_at>=?)) ORDER BY seq DESC LIMIT 4096`)
+            (detected_at>=? OR received_at>=?) ORDER BY seq DESC LIMIT 4096`)
             .bind(env.DEVICE_ID,now-3600,now-3600).all();
           const battery=await env.DB.prepare('SELECT battery_mv FROM events WHERE device_id=? ORDER BY seq DESC LIMIT 1').bind(env.DEVICE_ID).first();
-          return json({label:env.DEVICE_LABEL,now,device,battery_mv:battery?.battery_mv??null,...summarize(results,device,now),events:results.slice(0,100)});
+          return json({label:env.DEVICE_LABEL,now,device,revision,wifi,battery_mv:battery?.battery_mv??null,
+            ...summarize(results,device,now),events:results.slice(0,100)});
         }
         if(url.pathname==='/api/history') {
           const before=Number(url.searchParams.get('before')??4294967296);
@@ -119,7 +164,8 @@ export default {
   },
   async scheduled(_event,env) {
     // 30 days of history. Old untimed records expire by arrival, never activate a storm.
-    const cutoff=Math.floor(Date.now()/1000)-30*86400;
+    const now=Math.floor(Date.now()/1000), cutoff=now-30*86400;
     await env.DB.prepare('DELETE FROM events WHERE COALESCE(detected_at,received_at)<?').bind(cutoff).run();
+    await expireWifi(env,now);
   }
 };

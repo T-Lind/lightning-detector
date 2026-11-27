@@ -54,7 +54,7 @@ Spray-test the closed **empty** box using dry tissue to reveal ingress; avoid im
 
 ## 6. Configure cloud and normal firmware
 
-Follow [cloud setup](cloud-setup.md), then [firmware provisioning](firmware.md): deploy your own Worker/database, set distinct ingestion/read secrets, verify the HTTPS root and provision Wi-Fi/URL/device identity. Use a 2.4 GHz network and keep the dashboard token out of firmware.
+Follow [cloud setup](cloud-setup.md), then [firmware provisioning](firmware.md): deploy your own Worker/database, set distinct ingestion and dashboard secrets, verify the HTTPS root and provision Wi-Fi/URL/device identity. Use a 2.4 GHz network and keep the dashboard token out of firmware.
 
 Initialize LittleFS only on a **new device with no history**. Normal firmware refuses to autoformat failures. Routine application upgrades must preserve LittleFS and NVS. Flash `feather`, confirm sensor/storage health and upload acknowledgment, then verify the initial heartbeat in the dashboard. Use [commissioning](commissioning.md) for battery-powered wake, queue recovery, voltage calibration and current measurements.
 

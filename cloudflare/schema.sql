@@ -27,3 +27,11 @@ CREATE TABLE IF NOT EXISTS alert_state (
   device_id TEXT PRIMARY KEY,
   last_notified INTEGER NOT NULL DEFAULT 0
 );
+CREATE TABLE IF NOT EXISTS wifi_change (
+  device_id TEXT PRIMARY KEY,
+  id TEXT NOT NULL,
+  sealed TEXT,
+  state TEXT NOT NULL CHECK (state IN ('pending','applied','failed','expired')),
+  expires_at INTEGER NOT NULL,
+  verified_at INTEGER
+);

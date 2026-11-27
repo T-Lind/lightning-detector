@@ -153,3 +153,27 @@ test('rejected access, service errors and timeout have distinct recoverable mess
   const slow = new DashboardClient({ timeoutMs: 5, fetchImpl: (_url, { signal }) => new Promise((_resolve, reject) => signal.addEventListener('abort', () => reject(new Error('aborted')))) });
   await assert.rejects(slow.request('/api/status'), /too long/);
 });
+
+test('queuing and canceling Wi-Fi use the same dashboard token and show conflicts without signing out', async () => {
+  const persistentStorage = fakeStorage();
+  const client = new DashboardClient({ persistentStorage, fetchImpl: async (path, options) => {
+    assert.equal(options.headers.Authorization, 'Bearer owner');
+    if (path === '/api/status') return Response.json({ ok: true });
+    if (options.method === 'POST') {
+      assert.equal(path, '/api/wifi');
+      assert.deepEqual(Object.keys(options.headers).sort(), ['Authorization', 'Content-Type']);
+      assert.deepEqual(JSON.parse(options.body), { ssid: 'new Wi-Fi', password: 'test password' });
+      return Response.json({ id: 'test-id', state: 'pending', can_cancel: true }, { status: 202 });
+    }
+    assert.equal(options.method, 'DELETE'); assert.equal(path, '/api/wifi/test-id');
+    assert.equal(options.body, undefined);
+    return Response.json({ error: 'Already verified' }, { status: 409 });
+  } });
+  client.useToken('owner', { rememberBrowser: true }); client.remember();
+  const change = await client.request('/api/wifi', { method: 'POST', body: { ssid: 'new Wi-Fi', password: 'test password' } });
+  assert.equal(change.can_cancel, true);
+  await assert.rejects(client.request('/api/wifi/' + change.id, { method: 'DELETE' }), /Already verified/);
+  assert.equal(client.token, 'owner');
+  assert.equal(persistentStorage.getItem('dashboard-token'), 'owner');
+  await client.request('/api/status');
+});

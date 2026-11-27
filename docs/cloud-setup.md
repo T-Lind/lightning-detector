@@ -23,7 +23,7 @@ npm.cmd run db:local
 npm.cmd run dev
 ```
 
-Run the generator separately for each secret. Open `http://127.0.0.1:8787` and enter the read token. The ingestion key is used as literal UTF-8 text on both server and device, not decoded hex bytes.
+Run the generator separately for each secret. Open `http://127.0.0.1:8787` and enter the dashboard token (`READ_TOKEN`). The ingestion key is used as literal UTF-8 text on both server and device, not decoded hex bytes.
 
 For a synthetic observation in the local database, use a second terminal:
 
@@ -57,7 +57,7 @@ npx.cmd wrangler secret put READ_TOKEN
 npm.cmd run deploy
 ```
 
-Paste values at the prompts; avoid putting production secrets into command lines, tracked files, screenshots or issues. The result gives your HTTPS `workers.dev` address. The static login shell is public. Verify `/api/status` and `/api/history` reject unauthenticated reads, then log in with the read token. Provision firmware with the same DEVICE_ID and DEVICE_SECRET and the returned **base URL without a trailing slash**. There is no home-router port forwarding.
+Paste values at the prompts. Avoid putting production secrets into command lines, tracked files, screenshots or issues. The result gives your HTTPS `workers.dev` address. The static login shell is public. Verify `/api/status` and `/api/history` reject unauthenticated reads, then log in with the dashboard token. Provision firmware with the same DEVICE_ID and DEVICE_SECRET and the returned **base URL without a trailing slash**. There is no home-router port forwarding.
 
 Preview URLs are disabled by the template. No notification destination is configured. Static assets are self-contained, with no CDN, map service or third-party chart library.
 
@@ -75,11 +75,21 @@ This writes ignored `firmware/include/tls_ca.h`. Use a root trust anchor, not th
 
 **Remember this browser** is checked by default. An accepted token is saved in the site's local storage for repeat visits in the same browser profile. Unchecking uses tab-only session storage. Sign out clears both stores; other remembered tabs return to login when saved access changes. Blocked storage falls back to tab/page access with an explanatory message. Private browsing, cleared data, another profile/device or token rotation can require login again. Save access only in a browser you trust.
 
-The dashboard checks once per minute while visible; health reports from the device normally arrive every six hours. Its last successful cloud check is separate from the station's last report. Connection failures mark retained readings stale; a sensor/storage fault or >12-hour overdue report makes activity unknown.
+The visible dashboard checks for new uploads every five seconds and refreshes its full summary at least once a minute. It checks immediately when reopened. The last successful cloud check is separate from the station's last report. Connection failures mark retained readings stale; a sensor/storage fault or >12-hour overdue report makes activity unknown. The dashboard does not send phone or closed-tab alerts.
 
-History loads in 200-row pages, displays 20 matching rows and caps a tab at 2,000 loaded records. JSON export includes all loaded records. The **Distance over time** scatter plot uses detection times from loaded history for the last 24 hours, preserves overhead/beyond-40 km semantics and does not infer a direction or predicted track. Untimed/missing/invalid ranges are counted separately. Unloaded or uncaptured events cannot appear.
+History loads in 200-row pages, displays 20 matching rows and caps a tab at 2,000 loaded records. Timed lightning entries show both the station’s detection time and when the cloud received the report. JSON export includes all loaded records. The **Distance over time** plot uses stored detection times for the past 24 hours or seven days, independently of loaded history. Weekly activity counts recorded lightning only. Range updates can be displayed as separate diagnostic markers. The range plot preserves overhead/beyond-40 km semantics and does not infer a direction or predicted track.
 
 The voltage-based battery estimate is rounded to 5% and is not a measured state of charge. USB charging, absence of a battery, load, temperature and ADC calibration affect it; see [power](power.md).
+
+## Change station Wi-Fi
+
+Run the current `schema.sql` against your D1 database before deploying the updated Worker. The Wi-Fi migration adds one table without modifying or deleting existing data. Flash firmware 1.1.0 or newer. The existing dashboard token authorizes Wi-Fi changes. Only share it with people who should be able to manage the station. The device still uses its own signing secret and does not know the dashboard token.
+
+1. Sign into the dashboard and open **Station health → Change station Wi-Fi**.
+2. Enter the 2.4 GHz WPA2 Personal network name and password. Enterprise, open and captive-portal networks are not supported by the form.
+3. Keep the old network online until the dashboard reports that the device saved the new one. Allow up to six hours in quiet operation to pick up the request. The request can be canceled until the station verifies the new connection, and unconfirmed requests expire after 24 hours. If testing fails, the device keeps the previous settings and you can submit a corrected request. If the old network is already gone, use [USB recovery](firmware.md#production-settings).
+
+The dashboard shows the change status without returning the SSID or password. The Worker encrypts both for this device before storing the pending command in D1. Completion or cancellation clears the encrypted payload, and scheduled cleanup clears expired payloads. The dashboard does not save the Wi-Fi password in browser storage. The verified network profile is saved in ESP32 NVS. This build does not enable flash encryption.
 
 ## Retention, outages and costs
 

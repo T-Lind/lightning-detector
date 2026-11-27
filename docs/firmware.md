@@ -59,6 +59,8 @@ Copy-Item firmware/include/secrets.example.h firmware/include/secrets.h
 
 Set WIFI_SSID, WIFI_PASSWORD, API_BASE_URL, DEVICE_ID and DEVICE_SECRET. Use your **HTTPS Worker base URL with no trailing slash**. The secret must be the same 64-character text as the Cloudflare ingestion secret. Keep the dashboard READ_TOKEN separate and never copy it into firmware. Follow [TLS root setup](cloud-setup.md) to create `tls_ca.h`. Both real headers are ignored by Git.
 
+The compiled Wi-Fi name and password are the bootstrap profile. Firmware 1.1.0+ can save a verified replacement from the [dashboard](cloud-setup.md#change-station-wi-fi). If both networks are unavailable, update `WIFI_SSID` and `WIFI_PASSWORD` in the local `secrets.h`, increment `WIFI_PROFILE_REVISION` (the default is `1`), and upload just the `feather` firmware over USB. This ignores the previously saved profile without erasing the event queue or resetting sequence reservations. If a conflicting dashboard change is still pending, cancel it or wait for it to expire before reconnecting with USB-provisioned settings to avoid reapplying it.
+
 For the actual sensor adjust only measured/intentional settings in `config.h`:
 
 | Setting | Initial value | Effect |
@@ -69,11 +71,12 @@ For the actual sensor adjust only measured/intentional settings in `config.h`:
 | SPIKE | 2 | Shape rejection threshold; aggressive filtering can lose real detections |
 | MASK_DISTURBERS | true | Outdoor build suppresses disturber wakes; bench build overrides false |
 | HEARTBEAT_S | 21600 | Six-hour health interval |
-| MIN_UPLOAD_S | 30 | Upload spacing during repeated events |
-| RETRY_S | 900 | Retry queued upload after failed connection |
+| ROUTINE_UPLOAD_S | 30 | Minimum spacing for routine-only uploads; lightning bypasses it |
+| FIRST_RETRY_S / MAX_RETRY_S | 15 / 900 | Initial and maximum upload retry delay after failure |
 | NOISE_BACKOFF_S | 60 | Timer-only recovery from repeated/high IRQ noise |
 | BATTERY_CAL | 1.0 | Meter-derived adjustment for onboard voltage divider |
 | NTP_TIMEOUT_MS | 8000 | Covers lwIP's randomized startup delay of up to 5s plus the time request |
+| CLOCK_REFRESH_S | 3600 | Reuse the last verified RTC clock for one hour, then resync on the next upload |
 | LOW_BATTERY_MV | 3400 | Skip radio; bring in to recharge |
 
 Do not blindly tune away persistent noise. First correct the location, loose connections, cable routing, nearby power electronics and antenna calibration.
@@ -101,4 +104,8 @@ GPIO33 wakes on HIGH while a timer provides health/retry recovery. Only the AS39
 
 Persistent IRQ HIGH or repeated immediate noise wakes disable IRQ wake for a 60-second timer interval. Register/configuration errors trigger the same recovery path. This is a reduced-detection state, not a healthy sensor. A disconnected sensor needs physical repair even if the rest of the firmware keeps sending health reports.
 
-Network attempts have bounded association/HTTP/TLS timeouts and a soft 25-second cycle budget. The budget is checked between batches; one in-progress network request can run beyond it, so it is not a hard real-time deadline. Each network attempt waits up to 8 seconds for a fresh NTP sample, even when the RTC clock looks plausible. The SDK randomizes SNTP startup by up to 5 seconds, so the original 3-second wait could expire before a request was sent. Events captured before sync retain their recorded time; the cloud stores an implausible future capture time as untimed. If NTP, Wi-Fi or TLS fails, the node keeps its queue and sleeps before retry. No cloud command or remote web request can wake it.
+When the sensor reports lightning and the battery permits radio use, the device attempts HTTPS on that wake, without waiting for the routine upload cooldown. It puts the newest lightning observations at the front of a batch so a backlog of routine records does not hold up fresh reports. It also checks for sensor interrupts during Wi-Fi and NTP waits. If the first attempt for queued lightning fails, the retry starts at 15 seconds and doubles up to 15 minutes. An outage, low battery, noise lockout or a busy sensor can still delay or prevent reporting.
+
+Association, HTTPS and NTP have bounded timeouts and the normal batch loop has a soft 25-second budget. One request or an occasional Wi-Fi trial can extend the wake. A recently synced RTC avoids a fresh NTP wait on every strike. The firmware still requires NTP after a cold start or an hour since the last sync, and it resyncs and retries once if the Worker rejects a batch sent with a retained clock. Capture times are not rewritten after sync. Records captured without a usable clock, or implausibly far in the future, do not count as current strikes.
+
+No cloud command or remote web request can wake the detector. To change Wi-Fi, the device receives a queued command on its existing connection, tries the replacement only after it sends its observations, and saves it only if it can reach the signed probe endpoint over verified HTTPS. If the trial fails it keeps the last working settings and reports the result on a following wake.
